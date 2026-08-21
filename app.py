@@ -15,6 +15,8 @@ from sklearn.decomposition import TruncatedSVD
 from sklearn.feature_extraction.text import CountVectorizer, TfidfVectorizer
 from sklearn.metrics.pairwise import cosine_similarity
 
+from persistence import get_document_store, _doc_hash
+
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s: %(message)s")
 
 EMBEDDING_MODEL = "mistral-embed"
@@ -1049,6 +1051,38 @@ def render_chat_history():
                         render_hybrid_retrieval_sources(report, key_suffix=str(msg_idx))
 
 
+def _rebuild_index_from_saved_docs(
+    client: "Mistral",
+    store,
+    status_container=None,
+) -> tuple["MistralRAGChatbot | None", dict]:
+    """
+    Load all documents from the persistence layer and rebuild the RAG index.
+    Returns (chatbot_or_None, meta_dict).
+    """
+    saved_docs = store.load_all_documents()
+    if not saved_docs:
+        return None, {}
+
+    if status_container:
+        status_container.caption(f"Loading {len(saved_docs)} saved document(s)…")
+
+    progress = st.progress(0.0)
+    status_line = st.empty()
+
+    try:
+        chatbot = MistralRAGChatbot.from_pdfs(
+            client, saved_docs, progress, status_line
+        )
+        progress.progress(1.0)
+        return chatbot, chatbot.doc_meta
+    except Exception as e:
+        logging.error("Failed to rebuild index from saved docs: %s", e)
+        progress.empty()
+        status_line.empty()
+        return None, {}
+
+
 def main():
     st.set_page_config(
         page_title="Document Chat",
@@ -1090,6 +1124,35 @@ def main():
             margin-bottom: 12px;
             box-shadow: 0 2px 8px rgba(0,0,0,0.2);
         }
+        .doc-card {
+            background: linear-gradient(135deg, #1a2332 0%, #243447 100%);
+            border: 1px solid rgba(255,255,255,0.08);
+            border-radius: 10px;
+            padding: 10px 14px;
+            margin: 6px 0;
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+        }
+        .doc-card .doc-name {
+            font-size: 0.85rem;
+            color: #e0e6f0;
+            font-weight: 500;
+        }
+        .doc-card .doc-meta {
+            font-size: 0.72rem;
+            color: #8899aa;
+        }
+        .persistence-badge {
+            display: inline-block;
+            background: linear-gradient(135deg, #1b6b3a 0%, #28a745 100%);
+            color: white;
+            font-size: 0.7rem;
+            padding: 2px 8px;
+            border-radius: 10px;
+            margin-left: 6px;
+            font-weight: 600;
+        }
         </style>
         """,
         unsafe_allow_html=True,
@@ -1098,7 +1161,8 @@ def main():
     st.markdown(
         '<div class="fixed-header"><h2 style="margin:0;">Chat with your documents</h2>'
         '<p style="font-size:0.85rem;margin:4px 0 0;opacity:0.9;">'
-        "Upload one or more PDFs · hybrid search across all files"
+        "Upload one or more PDFs · documents persist forever"
+        ' <span class="persistence-badge">☁️ Auto-saved</span>'
         "</p></div>",
         unsafe_allow_html=True,
     )
@@ -1106,6 +1170,14 @@ def main():
     api_key = get_mistral_api_key()
     client = get_mistral_client(api_key)
 
+    # ── Initialize persistence ────────────────────────────────────────
+    if "doc_store" not in st.session_state:
+        st.session_state.doc_store = get_document_store()
+
+    store = st.session_state.doc_store
+    persistence_available = store is not None
+
+    # ── Session state defaults ────────────────────────────────────────
     if "chat_history" not in st.session_state:
         st.session_state.chat_history = []
     if "chatbot" not in st.session_state:
@@ -1118,6 +1190,47 @@ def main():
         st.session_state.doc_preview = None
     if "doc_stats" not in st.session_state:
         st.session_state.doc_stats = None
+    if "persistence_initialized" not in st.session_state:
+        st.session_state.persistence_initialized = False
+
+    # ── Auto-load saved documents on first run ────────────────────────
+    if persistence_available and not st.session_state.persistence_initialized:
+        st.session_state.persistence_initialized = True
+        saved_docs = store.list_documents()
+        if saved_docs:
+            with st.status(
+                f"🔄 Restoring {len(saved_docs)} saved document(s)…", expanded=True
+            ) as restore_status:
+                chatbot, meta = _rebuild_index_from_saved_docs(
+                    client, store, restore_status
+                )
+                if chatbot:
+                    st.session_state.chatbot = chatbot
+                    st.session_state.uploaded_names = [
+                        d["filename"] for d in saved_docs
+                    ]
+                    st.session_state.doc_preview = meta.get("preview", "")
+                    st.session_state.doc_stats = {
+                        "chunks": meta.get("chunk_count", 0),
+                        "chars": meta.get("char_count", 0),
+                        "documents": meta.get("document_count", 0),
+                    }
+                    st.session_state.chunks_indexed = meta.get("chunks_indexed", [])
+                    st.session_state.documents_table = meta.get("documents", [])
+                    restore_status.update(
+                        label=f"✅ Restored {len(saved_docs)} document(s)",
+                        state="complete",
+                    )
+                else:
+                    restore_status.update(
+                        label="No text found in saved documents",
+                        state="error",
+                    )
+
+        # Load saved chat history
+        saved_chat = store.load_chat_history()
+        if saved_chat and not st.session_state.chat_history:
+            st.session_state.chat_history = saved_chat
 
     model = "mistral-small-latest"
     top_k = 5
@@ -1126,6 +1239,18 @@ def main():
 
     with st.sidebar:
         st.header("Your documents")
+
+        # ── Persistence status ────────────────────────────────────────
+        if persistence_available:
+            st.caption("☁️ Documents auto-saved to GitHub Gist")
+        else:
+            st.warning(
+                "⚠️ **Persistence not configured.** Documents will be lost on refresh.\n\n"
+                "Add `GITHUB_TOKEN` to your Streamlit secrets to enable persistence. "
+                "[How to set up →](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/managing-your-personal-access-tokens)"
+            )
+
+        # ── Upload new PDFs ───────────────────────────────────────────
         pdf_files = st.file_uploader(
             "Upload PDFs (one or more)",
             type=["pdf"],
@@ -1138,21 +1263,34 @@ def main():
             if st.session_state.get("files_id") != files_id:
                 try:
                     file_data = [(f.name, f.getvalue()) for f in pdf_files]
+
+                    # Save to persistence first
+                    if persistence_available:
+                        with st.spinner("Saving documents to cloud…"):
+                            for fname, fbytes in file_data:
+                                store.save_document(fname, fbytes)
+
+                    # Now load ALL documents (saved + newly uploaded)
+                    if persistence_available:
+                        all_docs = store.load_all_documents()
+                    else:
+                        all_docs = file_data
+
                     with st.status(
-                        f"Indexing {len(file_data)} document(s)…", expanded=True
+                        f"Indexing {len(all_docs)} document(s)…", expanded=True
                     ) as idx_status:
                         progress = st.progress(0.0)
                         status_line = st.empty()
                         st.session_state.chatbot = MistralRAGChatbot.from_pdfs(
                             client,
-                            file_data,
+                            all_docs,
                             progress,
                             status_line,
                         )
-                        idx_status.update(label="Indexing complete", state="complete")
+                        idx_status.update(label="Indexing complete ✅", state="complete")
                     meta = st.session_state.chatbot.doc_meta
                     st.session_state.files_id = files_id
-                    st.session_state.uploaded_names = [f.name for f in pdf_files]
+                    st.session_state.uploaded_names = [d[0] for d in all_docs]
                     st.session_state.doc_preview = meta.get("preview", "")
                     st.session_state.doc_stats = {
                         "chunks": meta.get("chunk_count", 0),
@@ -1161,28 +1299,79 @@ def main():
                     }
                     st.session_state.chunks_indexed = meta.get("chunks_indexed", [])
                     st.session_state.documents_table = meta.get("documents", [])
-                    st.session_state.chat_history = []
+                    # Don't clear chat history on new upload
                 except Exception as e:
                     st.session_state.chatbot = None
                     st.error(str(e))
 
-            if st.session_state.chatbot is not None:
-                n_docs = len(st.session_state.uploaded_names)
-                st.success(f"Ready — **{n_docs}** document(s) indexed")
+        # ── Document Library ──────────────────────────────────────────
+        if st.session_state.chatbot is not None:
+            n_docs = len(st.session_state.uploaded_names)
+            st.success(f"Ready — **{n_docs}** document(s) indexed")
+
+            if persistence_available:
+                saved_docs = store.list_documents()
+                if saved_docs:
+                    st.markdown("##### 📚 Document Library")
+                    for doc in saved_docs:
+                        col1, col2 = st.columns([4, 1])
+                        with col1:
+                            size_kb = doc.get("size_bytes", 0) / 1024
+                            uploaded = doc.get("uploaded_at", "")[:10]
+                            st.markdown(
+                                f'<div class="doc-card">'
+                                f'<div><div class="doc-name">📄 {doc["filename"]}</div>'
+                                f'<div class="doc-meta">{size_kb:.0f} KB · {uploaded}</div></div>'
+                                f"</div>",
+                                unsafe_allow_html=True,
+                            )
+                        with col2:
+                            if st.button(
+                                "🗑️",
+                                key=f"del_{doc['doc_id']}",
+                                help=f"Delete {doc['filename']}",
+                            ):
+                                store.delete_document(doc["doc_id"])
+                                # Rebuild index from remaining docs
+                                remaining = store.load_all_documents()
+                                if remaining:
+                                    progress = st.progress(0.0)
+                                    status_line = st.empty()
+                                    st.session_state.chatbot = MistralRAGChatbot.from_pdfs(
+                                        client, remaining, progress, status_line
+                                    )
+                                    meta = st.session_state.chatbot.doc_meta
+                                    st.session_state.uploaded_names = [d[0] for d in remaining]
+                                    st.session_state.doc_preview = meta.get("preview", "")
+                                    st.session_state.doc_stats = {
+                                        "chunks": meta.get("chunk_count", 0),
+                                        "chars": meta.get("char_count", 0),
+                                        "documents": meta.get("document_count", 0),
+                                    }
+                                    st.session_state.chunks_indexed = meta.get("chunks_indexed", [])
+                                    st.session_state.documents_table = meta.get("documents", [])
+                                else:
+                                    st.session_state.chatbot = None
+                                    st.session_state.uploaded_names = []
+                                    st.session_state.doc_stats = None
+                                    st.session_state.doc_preview = None
+                                st.rerun()
+            else:
                 for name in st.session_state.uploaded_names:
                     st.caption(f"📄 {name}")
-                meta = st.session_state.chatbot.doc_meta
-                empty_pages = sum(
-                    d.get("Pages", 0) - d.get("Pages with text", 0)
-                    for d in meta.get("documents", [])
-                    if d.get("Status") == "Indexed"
+
+            meta = st.session_state.chatbot.doc_meta
+            empty_pages = sum(
+                d.get("Pages", 0) - d.get("Pages with text", 0)
+                for d in meta.get("documents", [])
+                if d.get("Status") == "Indexed"
+            )
+            if empty_pages > 0:
+                st.warning(
+                    f"**{empty_pages} page(s)** had no selectable text (common with "
+                    "scanned PDFs). Only text-based pages are indexed. "
+                    "Re-export with real text or use OCR."
                 )
-                if empty_pages > 0:
-                    st.warning(
-                        f"**{empty_pages} page(s)** had no selectable text (common with "
-                        "scanned PDFs). Only text-based pages are indexed. "
-                        "Re-export with real text or use OCR."
-                    )
 
         stats = st.session_state.doc_stats
         if stats:
@@ -1242,10 +1431,20 @@ def main():
                 "then Mistral gives a correct general answer (e.g. sewing, cooking).",
             )
 
+        # ── Chat management ───────────────────────────────────────────
+        if st.session_state.chat_history:
+            st.divider()
+            if st.button("🗑️ Clear chat history", use_container_width=True):
+                st.session_state.chat_history = []
+                if persistence_available:
+                    store.clear_chat_history()
+                st.rerun()
+
     if st.session_state.chatbot is None:
         st.info(
             "**Upload one or more PDFs** in the sidebar, wait for indexing, then ask a question. "
-            "The app searches **all uploaded files** together (e.g. *Compare skills in my resume and cover letter*)."
+            "The app searches **all uploaded files** together (e.g. *Compare skills in my resume and cover letter*).\n\n"
+            "☁️ **Your documents are saved permanently** — they'll be here when you come back!"
         )
 
     render_chat_history()
@@ -1274,6 +1473,9 @@ def main():
             st.session_state.chat_history.append(
                 ("assistant", f"Something went wrong: {e}", {})
             )
+            # Save chat history even on error
+            if persistence_available:
+                store.save_chat_history(st.session_state.chat_history)
             st.rerun()
 
         if isinstance(response, str) and response.startswith("Error generating"):
@@ -1288,6 +1490,10 @@ def main():
             )
         else:
             st.session_state.chat_history.append(("assistant", response, source_info or {}))
+
+        # Persist chat history after every exchange
+        if persistence_available:
+            store.save_chat_history(st.session_state.chat_history)
 
         st.rerun()
 
