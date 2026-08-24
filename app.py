@@ -823,7 +823,9 @@ class MistralRAGChatbot:
         if response_style == "Detailed":
             return (
                 "Answer using ONLY the passages. Be specific; you may use a short paragraph "
-                "or a few bullets if needed."
+                "or a few bullets if needed. If the user asks for features or a list, you MUST "
+                "extract the exact bullet points or statements as they appear in the text. "
+                "Do not reword, generalize, summarize, or use your prior knowledge."
             )
         return (
             "Answer using ONLY the passages. "
